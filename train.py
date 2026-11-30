@@ -28,7 +28,11 @@ from stable_baselines3.common.callbacks import (
     CheckpointCallback,
 )
 from stable_baselines3.common.env_checker import check_env
-from stable_baselines3.common.logger import configure
+from stable_baselines3.common.logger import (
+    KVWriter,
+    Logger,
+    configure,
+)
 from stable_baselines3.common.monitor import Monitor
 
 from gym_env import ACCEnv
@@ -59,6 +63,41 @@ def get_git_commit():
         ).strip()
     except (OSError, subprocess.CalledProcessError):
         return None
+
+class LineOutputFormat(KVWriter):
+    """Print one compact line whenever PPO dumps its training metrics."""
+
+    def write(self, key_values, key_excluded, step=0):
+        fields = [
+            ("time/total_timesteps", "steps", ".0f"),
+            ("rollout/ep_rew_mean", "reward", ".2f"),
+            ("rollout/ep_len_mean", "ep_len", ".1f"),
+            ("train/approx_kl", "kl", ".5f"),
+            ("train/clip_fraction", "clip", ".3f"),
+            ("train/entropy_loss", "entropy_loss", ".3f"),
+            ("train/value_loss", "value_loss", ".2f"),
+            ("train/explained_variance", "expl_var", ".3f"),
+            ("train/std", "action_std", ".3f"),
+            ("time/fps", "fps", ".0f"),
+        ]
+
+        parts = []
+
+        for key, label, number_format in fields:
+            if key not in key_values:
+                continue
+
+            if "stdout" in key_excluded.get(key, ()):
+                continue
+
+            value = float(key_values[key])
+            parts.append(f"{label}={value:{number_format}}")
+
+        if parts:
+            print("TRAIN | " + " | ".join(parts), flush=True)
+
+    def close(self):
+        pass
 
 
 class FixedValidationCallback(BaseCallback):
