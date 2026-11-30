@@ -1,6 +1,8 @@
 """Train PPO, select on validation seeds; hold-out test seeds live in evaluate.py."""
 import argparse
 import json
+import random
+import numpy as np
 from pathlib import Path
 from dataclasses import asdict
 import torch
@@ -15,6 +17,12 @@ if __name__=='__main__':
     p.add_argument('--seed',type=int,default=0);p.add_argument('--out',default='runs/ppo')
     args=p.parse_args();out=Path(args.out);out.mkdir(parents=True,exist_ok=True)
     torch.set_num_threads(1)
+    
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.use_deterministic_algorithms(True)
+
     env=ACCEnv();check_env(env)
     validation=Monitor(ACCEnv());validation.reset(seed=10_000)
     model=PPO('MlpPolicy',Monitor(env),seed=args.seed,device='cpu',verbose=1,
