@@ -1,0 +1,27 @@
+warning: in the working copy of 'train.py', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/train.py b/train.py[m
+[1mindex ccdced4..e159f7e 100644[m
+[1m--- a/train.py[m
+[1m+++ b/train.py[m
+[36m@@ -1,6 +1,8 @@[m
+ """Train PPO, select on validation seeds; hold-out test seeds live in evaluate.py."""[m
+ import argparse[m
+ import json[m
+[32m+[m[32mimport random[m
+[32m+[m[32mimport numpy as np[m
+ from pathlib import Path[m
+ from dataclasses import asdict[m
+ import torch[m
+[36m@@ -15,6 +17,12 @@[m [mif __name__=='__main__':[m
+     p.add_argument('--seed',type=int,default=0);p.add_argument('--out',default='runs/ppo')[m
+     args=p.parse_args();out=Path(args.out);out.mkdir(parents=True,exist_ok=True)[m
+     torch.set_num_threads(1)[m
+[32m+[m[41m    [m
+[32m+[m[32m    random.seed(args.seed)[m
+[32m+[m[32m    np.random.seed(args.seed)[m
+[32m+[m[32m    torch.manual_seed(args.seed)[m
+[32m+[m[32m    torch.use_deterministic_algorithms(True)[m
+[32m+[m
+     env=ACCEnv();check_env(env)[m
+     validation=Monitor(ACCEnv());validation.reset(seed=10_000)[m
+     model=PPO('MlpPolicy',Monitor(env),seed=args.seed,device='cpu',verbose=1,[m
