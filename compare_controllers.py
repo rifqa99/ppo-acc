@@ -24,6 +24,11 @@ def write_csv(path, rows):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--run", type=Path, required=True)
+    parser.add_argument(
+        "--suite",
+        choices=("validation", "test"),
+        default="validation",
+    )
     args = parser.parse_args()
 
     run_dir = args.run.resolve()
@@ -42,10 +47,14 @@ def main():
         (run_dir / "config.json").read_text(encoding="utf-8")
     )
 
-    seeds = config["validation_seeds"]
     scenarios = config["validation_scenarios"]
 
-    output_dir = run_dir / "ppo_vs_pd_validation"
+    if args.suite == "validation":
+        seeds = config["validation_seeds"]
+    else:
+        seeds = list(range(20000, 20100))
+
+    output_dir = run_dir / f"ppo_vs_pd_{args.suite}"
     output_dir.mkdir(exist_ok=False)
 
     trajectory_dir = output_dir / "trajectories"
@@ -242,7 +251,7 @@ def main():
         write_csv(output_dir / "summary.csv", summaries)
 
         metadata = {
-            "suite": "validation",
+            "suite": args.suite,
             "seeds": seeds,
             "scenarios": scenarios,
             "model_sha256": hashlib.sha256(
