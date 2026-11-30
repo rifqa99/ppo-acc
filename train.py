@@ -1,21 +1,34 @@
-"""Train reproducible PPO with a fixed validation suite.
-
-All outputs are saved under --out.
-For Colab, pass a Google Drive directory through --out.
-
-Checkpoints support model recovery, but are not exact snapshots of
-the environment and all random-generator states for seamless resumption.
-"""
+"""Reproducible PPO training with fixed validation and automatic saving."""
 
 import argparse
 import csv
+import hashlib
 import json
+import os
 import platform
 import random
 import subprocess
 import sys
+import traceback
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
+
+# Set Python's hash seed before importing the training libraries.
+# Re-execute once if the requested setting is not already active.
+if __name__ == "__main__":
+    bootstrap = argparse.ArgumentParser(add_help=False)
+    bootstrap.add_argument("--seed", type=int, default=42)
+    bootstrap_args, _ = bootstrap.parse_known_args()
+
+    if not 0 <= bootstrap_args.seed < 2**32:
+        bootstrap.error("--seed must be between 0 and 2**32 - 1")
+
+    requested_seed = str(bootstrap_args.seed)
+
+    if os.environ.get("PYTHONHASHSEED") != requested_seed:
+        os.environ["PYTHONHASHSEED"] = requested_seed
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
 import gymnasium
 import numpy as np
@@ -28,11 +41,7 @@ from stable_baselines3.common.callbacks import (
     CheckpointCallback,
 )
 from stable_baselines3.common.env_checker import check_env
-from stable_baselines3.common.logger import (
-    KVWriter,
-    Logger,
-    configure,
-)
+from stable_baselines3.common.logger import CSVOutputFormat, KVWriter, Logger
 from stable_baselines3.common.monitor import Monitor
 
 from gym_env import ACCEnv
@@ -41,31 +50,32 @@ from gym_env import ACCEnv
 VALIDATION_SEEDS = (10000, 10001, 10002, 10003, 10004)
 VALIDATION_SCENARIOS = ("constant", "brake", "stop_go", "random")
 
-
-def set_random_seeds(seed):
-    """Configure deterministic CPU training."""
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-    torch.set_num_threads(1)
-    torch.use_deterministic_algorithms(True)
+SOURCE_DIR = Path(__file__).resolve().parent
 
 
-def get_git_commit():
-    """Return the source repository commit when available."""
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=Path(__file__).resolve().parent,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
+class Tee:
+    """Write console output to both the terminal and a log file."""
+
+    def __init__(self, terminal, log_file):
+        self.terminal = terminal
+        self.log_file = log_file
+
+    def write(self, text):
+        self.terminal.write(text)
+        self.log_file.write(text)
+        self.flush()
+        return len(text)
+
+    def flush(self):
+        self.terminal.flush()
+        self.log_file.flush()
+
+    def isatty(self):
+        return False
+
 
 class LineOutputFormat(KVWriter):
-    """Print one compact line whenever PPO dumps its training metrics."""
+    """Print one text line per PPO logging update."""
 
     def write(self, key_values, key_excluded, step=0):
         fields = [
@@ -100,57 +110,122 @@ class LineOutputFormat(KVWriter):
         pass
 
 
+def save_json(path, data):
+    path.write_text(
+        json.dumps(data, indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+
+
+def append_csv(path, rows):
+    new_file = not path.exists()
+
+    with path.open("a", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+
+        if new_file:
+            writer.writeheader()
+
+        writer.writerows(rows)
+
+
+def git_output(*arguments):
+    try:
+        return subprocess.check_output(
+            ["git", *arguments],
+            cwd=SOURCE_DIR,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def set_seeds(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.set_num_threads(1)
+    torch.use_deterministic_algorithms(True)
+
+
+def save_experiment_setup(run_dir, args):
+    """Archive the actual source files, not only the Git commit."""
+    snapshot = run_dir / "source"
+    snapshot.mkdir()
+
+    hashes = {}
+
+    candidates = set(SOURCE_DIR.glob("*.py"))
+    candidates.update(SOURCE_DIR.glob("requirements*.txt"))
+    candidates.update(SOURCE_DIR.glob("*.md"))
+
+    for file in sorted(candidates):
+        content = file.read_bytes()
+        (snapshot / file.name).write_bytes(content)
+        hashes[file.name] = hashlib.sha256(content).hexdigest()
+
+    save_json(run_dir / "source_hashes.json", hashes)
+
+    packages = subprocess.check_output(
+        [sys.executable, "-m", "pip", "freeze"],
+        text=True,
+    )
+    (run_dir / "requirements-lock.txt").write_text(
+        packages,
+        encoding="utf-8",
+    )
+
+    save_json(
+        run_dir / "metadata.json",
+        {
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+            "command": [sys.executable, *sys.argv],
+            "source_directory": str(SOURCE_DIR),
+            "git_commit": git_output("rev-parse", "HEAD"),
+            "git_status": git_output("status", "--porcelain"),
+            "python": sys.version,
+            "platform": platform.platform(),
+            "processor": platform.processor(),
+            "python_hash_seed": os.environ.get("PYTHONHASHSEED"),
+            "training_seed": args.seed,
+            "versions": {
+                "numpy": np.__version__,
+                "torch": str(torch.__version__),
+                "gymnasium": gymnasium.__version__,
+                "stable_baselines3": stable_baselines3.__version__,
+            },
+        },
+    )
+
+
 class FixedValidationCallback(BaseCallback):
-    """Evaluate identical scenarios and seeds at every checkpoint.
+    """Evaluate the same 20 episodes and save the best mean-return model."""
 
-    Select the best model by mean episode return.
-    Evaluation uses deterministic actions and never steps the training
-    environment.
-    """
+    def __init__(self, run_dir, eval_freq):
+        super().__init__(verbose=0)
 
-    def __init__(self, output_dir, eval_freq=10000, verbose=1):
-        super().__init__(verbose=verbose)
-
-        self.output_dir = Path(output_dir)
+        self.run_dir = run_dir
         self.eval_freq = eval_freq
-        self.best_mean_reward = -np.inf
+        self.env = ACCEnv()
+        self.best_reward = -float("inf")
         self.last_eval_step = None
-
-        self.validation_env = ACCEnv()
-        self.summary_path = self.output_dir / "validation_summary.csv"
-        self.episodes_path = self.output_dir / "validation_episodes.csv"
-
-    @staticmethod
-    def append_rows(path, rows):
-        """Append records, creating the CSV header on first use."""
-        write_header = not path.exists()
-
-        with path.open("a", newline="", encoding="utf-8") as file:
-            writer = csv.DictWriter(file, fieldnames=list(rows[0]))
-
-            if write_header:
-                writer.writeheader()
-
-            writer.writerows(rows)
 
     def evaluate_suite(self):
         records = []
 
         for scenario in VALIDATION_SCENARIOS:
             for seed in VALIDATION_SEEDS:
-                # Resetting with the same seed reproduces the same
-                # initial state and lead-vehicle acceleration schedule.
-                observation, _ = self.validation_env.reset(
+                observation, _ = self.env.reset(
                     seed=seed,
                     options={"scenario": scenario},
                 )
 
                 total_reward = 0.0
-                squared_errors = []
-                squared_jerks = []
+                errors = []
+                jerks = []
                 minimum_gap = float("inf")
                 minimum_ttc = float("inf")
-                episode_steps = 0
 
                 while True:
                     action, _ = self.model.predict(
@@ -159,16 +234,12 @@ class FixedValidationCallback(BaseCallback):
                     )
 
                     observation, reward, terminated, truncated, info = (
-                        self.validation_env.step(action)
+                        self.env.step(action)
                     )
 
                     total_reward += float(reward)
-                    episode_steps += 1
-
-                    error = info["gap"] - info["target"]
-                    squared_errors.append(error**2)
-                    squared_jerks.append(info["jerk"]**2)
-
+                    errors.append(info["gap"] - info["target"])
+                    jerks.append(info["jerk"])
                     minimum_gap = min(minimum_gap, info["gap"])
                     minimum_ttc = min(minimum_ttc, info["ttc"])
 
@@ -181,130 +252,85 @@ class FixedValidationCallback(BaseCallback):
                         "scenario": scenario,
                         "reset_seed": seed,
                         "episode_reward": total_reward,
-                        "episode_steps": episode_steps,
+                        "episode_steps": len(errors),
                         "duration_seconds": float(info["time"]),
                         "success": bool(info["success"]),
                         "violation": bool(info["violation"]),
                         "lost": bool(info["lost"]),
                         "gap_rmse": float(
-                            np.sqrt(np.mean(squared_errors))
+                            np.sqrt(np.mean(np.square(errors)))
                         ),
                         "jerk_rms": float(
-                            np.sqrt(np.mean(squared_jerks))
+                            np.sqrt(np.mean(np.square(jerks)))
                         ),
                         "minimum_gap": float(minimum_gap),
                         "minimum_ttc": float(minimum_ttc),
                     }
                 )
 
-        mean_reward = float(
-            np.mean([row["episode_reward"] for row in records])
-        )
+        def mean_of(key):
+            return float(np.mean([row[key] for row in records]))
 
         summary = {
             "training_timesteps": int(self.num_timesteps),
             "episodes": len(records),
-            "mean_reward": mean_reward,
+            "mean_reward": mean_of("episode_reward"),
             "std_reward": float(
                 np.std([row["episode_reward"] for row in records])
             ),
-            "success_rate": float(
-                np.mean([row["success"] for row in records])
-            ),
-            "violation_rate": float(
-                np.mean([row["violation"] for row in records])
-            ),
-            "lost_rate": float(
-                np.mean([row["lost"] for row in records])
-            ),
-            "mean_gap_rmse": float(
-                np.mean([row["gap_rmse"] for row in records])
-            ),
-            "mean_jerk_rms": float(
-                np.mean([row["jerk_rms"] for row in records])
-            ),
+            "success_rate": mean_of("success"),
+            "violation_rate": mean_of("violation"),
+            "lost_rate": mean_of("lost"),
+            "mean_duration_seconds": mean_of("duration_seconds"),
+            "mean_gap_rmse": mean_of("gap_rmse"),
+            "mean_jerk_rms": mean_of("jerk_rms"),
         }
 
-        self.append_rows(self.episodes_path, records)
-        self.append_rows(self.summary_path, [summary])
+        append_csv(self.run_dir / "validation_episodes.csv", records)
+        append_csv(self.run_dir / "validation_summary.csv", [summary])
 
-        self.logger.record("validation/mean_reward", mean_reward)
-        self.logger.record(
-            "validation/success_rate", summary["success_rate"]
-        )
-        self.logger.record(
-            "validation/mean_gap_rmse", summary["mean_gap_rmse"]
-        )
-        self.logger.record(
-            "validation/mean_jerk_rms", summary["mean_jerk_rms"]
-        )
+        is_best = summary["mean_reward"] > self.best_reward
 
-        if mean_reward > self.best_mean_reward:
-            self.best_mean_reward = mean_reward
-            self.model.save(self.output_dir / "best_model")
+        if is_best:
+            self.best_reward = summary["mean_reward"]
+            self.model.save(self.run_dir / "best_model")
+            save_json(self.run_dir / "best_validation.json", summary)
 
-            (self.output_dir / "best_validation.json").write_text(
-                json.dumps(summary, indent=2),
-                encoding="utf-8",
-            )
+        print(
+            f"VALID | steps={self.num_timesteps}"
+            f" | reward={summary['mean_reward']:.2f}"
+            f" | completed={summary['success_rate']:.0%}"
+            f" | violation={summary['violation_rate']:.0%}"
+            f" | lost={summary['lost_rate']:.0%}"
+            f" | duration={summary['mean_duration_seconds']:.1f}s"
+            f" | gap_rmse={summary['mean_gap_rmse']:.3f}m"
+            f" | jerk_rms={summary['mean_jerk_rms']:.3f}"
+            f" | best={'yes' if is_best else 'no'}",
+            flush=True,
+        )
 
         self.last_eval_step = int(self.num_timesteps)
 
-        if self.verbose:
-            print(
-                f"\nFixed validation at {self.num_timesteps} steps: "
-                f"reward={mean_reward:.2f}, "
-                f"success={summary['success_rate']:.1%}, "
-                f"gap RMSE={summary['mean_gap_rmse']:.3f} m",
-                flush=True,
-            )
-
     def _on_training_start(self):
-        # Establish the untrained policy's validation performance.
         self.evaluate_suite()
 
     def _on_step(self):
         if self.n_calls % self.eval_freq == 0:
             self.evaluate_suite()
-
         return True
 
     def _on_training_end(self):
-        # Evaluate the final policy even if its step count does not
-        # coincide with a scheduled evaluation.
         if self.last_eval_step != self.num_timesteps:
             self.evaluate_suite()
 
     def close(self):
-        self.validation_env.close()
+        self.env.close()
 
 
-def main():
-    parser = argparse.ArgumentParser()
+def run_training(args, run_dir):
+    save_experiment_setup(run_dir, args)
+    set_seeds(args.seed)
 
-    parser.add_argument("--steps", type=int, default=200000)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--out", type=Path, default=Path("runs/ppo"))
-    parser.add_argument("--eval-freq", type=int, default=10000)
-    parser.add_argument("--checkpoint-freq", type=int, default=10000)
-
-    args = parser.parse_args()
-
-    if args.steps <= 0:
-        parser.error("--steps must be positive")
-
-    if args.eval_freq <= 0 or args.checkpoint_freq <= 0:
-        parser.error("Evaluation and checkpoint frequencies must be positive")
-
-    if not 0 <= args.seed < 2**32:
-        parser.error("--seed must be between 0 and 2**32 - 1")
-
-    # A fresh output directory prevents accidental mixing of experiments.
-    args.out.mkdir(parents=True, exist_ok=False)
-
-    set_random_seeds(args.seed)
-
-    # Use a separate instance for interface checks.
     checking_env = ACCEnv()
 
     try:
@@ -312,15 +338,17 @@ def main():
     finally:
         checking_env.close()
 
-    # Reset global generators after the environment checker.
-    set_random_seeds(args.seed)
+    # The checker must not affect the subsequent training RNG sequence.
+    set_seeds(args.seed)
 
-    training_env = Monitor(
+    env = Monitor(
         ACCEnv(),
-        filename=str(args.out / "training.monitor.csv"),
+        filename=str(run_dir / "training.monitor.csv"),
     )
 
-    ppo_parameters = {
+    validation = FixedValidationCallback(run_dir, args.eval_freq)
+
+    parameters = {
         "n_steps": 1024,
         "batch_size": 64,
         "n_epochs": 10,
@@ -332,92 +360,171 @@ def main():
         "vf_coef": 0.5,
         "max_grad_norm": 0.5,
         "policy_kwargs": {
-            "net_arch": {
-                "pi": [64, 64],
-                "vf": [64, 64],
-            }
+            "net_arch": {"pi": [64, 64], "vf": [64, 64]},
         },
     }
 
-    config = {
-        "environment": asdict(training_env.unwrapped.sim.c),
-        "requested_timesteps": args.steps,
-        "training_seed": args.seed,
-        "validation_seeds": list(VALIDATION_SEEDS),
-        "validation_scenarios": list(VALIDATION_SCENARIOS),
-        "validation_selection_metric": "mean_episode_reward",
-        "eval_freq": args.eval_freq,
-        "checkpoint_freq": args.checkpoint_freq,
-        "device": "cpu",
-        "torch_threads": 1,
-        "deterministic_algorithms": True,
-        "ppo": ppo_parameters,
-        "versions": {
-            "python": sys.version,
-            "numpy": np.__version__,
-            "torch": torch.__version__,
-            "gymnasium": gymnasium.__version__,
-            "stable_baselines3": stable_baselines3.__version__,
+    save_json(
+        run_dir / "config.json",
+        {
+            "environment": asdict(env.unwrapped.sim.c),
+            "training_seed": args.seed,
+            "requested_timesteps": args.steps,
+            "device": "cpu",
+            "torch_threads": 1,
+            "deterministic_algorithms": True,
+            "validation_seeds": list(VALIDATION_SEEDS),
+            "validation_scenarios": list(VALIDATION_SCENARIOS),
+            "selection_metric": "mean_validation_episode_return",
+            "eval_freq": args.eval_freq,
+            "checkpoint_freq": args.checkpoint_freq,
+            "ppo": parameters,
         },
-        "platform": platform.platform(),
-        "git_commit": get_git_commit(),
-    }
-
-    (args.out / "config.json").write_text(
-        json.dumps(config, indent=2),
-        encoding="utf-8",
     )
 
-    validation = FixedValidationCallback(
-        output_dir=args.out,
-        eval_freq=args.eval_freq,
+    log_dir = run_dir / "training_logs"
+    log_dir.mkdir()
+
+    # Explicit output formats: no SB3 table formatter is installed.
+    logger = Logger(
+        folder=str(log_dir),
+        output_formats=[
+            CSVOutputFormat(str(log_dir / "progress.csv")),
+            LineOutputFormat(),
+        ],
     )
 
-    checkpoint = CheckpointCallback(
-        save_freq=args.checkpoint_freq,
-        save_path=str(args.out / "checkpoints"),
-        name_prefix="ppo",
-    )
+    model = None
 
     try:
         model = PPO(
             "MlpPolicy",
-            training_env,
+            env,
             seed=args.seed,
             device="cpu",
-            verbose=1,
-            **ppo_parameters,
+            verbose=0,
+            **parameters,
+        )
+        model.set_logger(logger)
+
+        checkpoint = CheckpointCallback(
+            save_freq=args.checkpoint_freq,
+            save_path=str(run_dir / "checkpoints"),
+            name_prefix="ppo",
+            verbose=0,
         )
 
-        model.set_logger(
-            configure(
-                str(args.out / "training_logs"),
-                ["stdout", "csv"],
-            )
+        print(
+            f"START | seed={args.seed} | requested_steps={args.steps}"
+            f" | device=cpu | validation_episodes=20",
+            flush=True,
         )
+        print(f"OUTPUT | {run_dir}", flush=True)
 
         model.learn(
             total_timesteps=args.steps,
             callback=[validation, checkpoint],
         )
 
-        model.save(args.out / "final_model")
+        model.save(run_dir / "final_model")
 
-        (args.out / "completion.json").write_text(
-            json.dumps(
-                {
-                    "status": "completed",
-                    "actual_timesteps": int(model.num_timesteps),
-                    "best_validation_reward": validation.best_mean_reward,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+        save_json(
+            run_dir / "completion.json",
+            {
+                "status": "completed",
+                "actual_timesteps": int(model.num_timesteps),
+                "best_validation_reward": validation.best_reward,
+            },
         )
 
+        print(
+            f"DONE | actual_steps={model.num_timesteps}"
+            f" | best_reward={validation.best_reward:.2f}",
+            flush=True,
+        )
+
+    except BaseException as error:
+        # Best-effort recovery; this is not an exact continuation snapshot.
+        if model is not None:
+            try:
+                model.save(run_dir / "interrupted_model")
+            except Exception:
+                traceback.print_exc()
+
+        save_json(
+            run_dir / "failure.json",
+            {
+                "status": "interrupted_or_failed",
+                "error": repr(error),
+                "actual_timesteps": (
+                    int(model.num_timesteps) if model is not None else 0
+                ),
+            },
+        )
+        raise
+
     finally:
-        training_env.close()
+        env.close()
         validation.close()
+        logger.close()
+
+
+def main():
+    default_root = (
+        Path("/content/drive/MyDrive/Makale_ACC")
+        if Path("/content").exists()
+        else SOURCE_DIR / "runs"
+    )
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--steps", type=int, default=200000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--root", type=Path, default=default_root)
+    parser.add_argument("--name", default=None)
+    parser.add_argument("--eval-freq", type=int, default=10000)
+    parser.add_argument("--checkpoint-freq", type=int, default=10000)
+    args = parser.parse_args()
+
+    if min(args.steps, args.eval_freq, args.checkpoint_freq) <= 0:
+        parser.error("Steps and callback frequencies must be positive")
+
+    if not 0 <= args.seed < 2**32:
+        parser.error("--seed must be between 0 and 2**32 - 1")
+
+    # Prevent saving into an ordinary local directory that only looks
+    # like a mounted Drive path.
+    drive_root = Path("/content/drive")
+
+    if args.root.is_absolute() and drive_root in args.root.parents:
+        if not (drive_root / "MyDrive").is_dir():
+            parser.error("Mount Google Drive before starting training")
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    name = args.name or f"ppo_seed{args.seed}_{timestamp}"
+
+    if name in (".", "..") or "/" in name or "\\" in name:
+        parser.error("--name must be a single folder name")
+
+    run_dir = args.root.expanduser().resolve() / name
+    run_dir.mkdir(parents=True, exist_ok=False)
+
+    original_stdout = sys.stdout
+    original_stderr = sys.stderr
+
+    with (run_dir / "console.log").open(
+        "w", encoding="utf-8", buffering=1
+    ) as console_log:
+        sys.stdout = Tee(original_stdout, console_log)
+        sys.stderr = Tee(original_stderr, console_log)
+
+        try:
+            run_training(args, run_dir)
+        except BaseException:
+            traceback.print_exc()
+            raise SystemExit(1)
+        finally:
+            sys.stdout = original_stdout
+            sys.stderr = original_stderr
 
 
 if __name__ == "__main__":
