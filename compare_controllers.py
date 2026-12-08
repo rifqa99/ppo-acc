@@ -41,7 +41,7 @@ def main():
     # Load the environment and PD controller saved with the experiment.
     sys.path.insert(0, str(source_dir))
     from gym_env import ACCEnv
-    from acc_env import baseline
+    from acc_env import baseline, Config
 
     config = json.loads(
         (run_dir / "config.json").read_text(encoding="utf-8")
@@ -69,7 +69,7 @@ def main():
     torch.use_deterministic_algorithms(True)
 
     model = PPO.load(model_path, device="cpu")
-    env = ACCEnv()
+    env = ACCEnv(Config(**config["environment"]))
 
     episode_records = []
     initial_observations = {}

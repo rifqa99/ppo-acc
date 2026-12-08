@@ -13,6 +13,6 @@ class ACCEnv(gym.Env):
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         episode_seed=int(self.np_random.integers(0,2**31))
-        return self.sim.reset(episode_seed,(options or {}).get('scenario',self.scenario)),{}
+        return self.sim.reset(episode_seed,(options or {}).get('scenario',self.scenario), (options or {}).get('road')),{}
     def step(self, action):
         return self.sim.step(action)

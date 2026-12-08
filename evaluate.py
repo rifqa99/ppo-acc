@@ -10,7 +10,7 @@ from acc_env import Simulation,Config,baseline
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--model');p.add_argument('--episodes',type=int,default=10)
-    p.add_argument('--fixed-gap',type=float);p.add_argument('--out',default='results/baseline')
+    p.add_argument('--fixed-gap',type=float,default=None);p.add_argument('--out',default='results/baseline')
     args=p.parse_args()
     if args.episodes<1:p.error('episodes must be positive')
     model=None

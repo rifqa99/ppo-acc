@@ -45,6 +45,7 @@ from stable_baselines3.common.logger import CSVOutputFormat, KVWriter, Logger
 from stable_baselines3.common.monitor import Monitor
 
 from gym_env import ACCEnv
+from acc_env import Config, ROADS, ENVIRONMENT_VERSION
 
 
 VALIDATION_SEEDS = (10000, 10001, 10002, 10003, 10004)
@@ -200,25 +201,25 @@ def save_experiment_setup(run_dir, args):
 
 
 class FixedValidationCallback(BaseCallback):
-    """Evaluate the same 20 episodes and save the best mean-return model."""
+    """Evaluate the same 140 episodes and save the best mean-return model."""
 
-    def __init__(self, run_dir, eval_freq):
+    def __init__(self, run_dir, eval_freq, config=None):
         super().__init__(verbose=0)
 
         self.run_dir = run_dir
         self.eval_freq = eval_freq
-        self.env = ACCEnv()
+        self.env = ACCEnv(config)
         self.best_reward = -float("inf")
         self.last_eval_step = None
 
     def evaluate_suite(self):
         records = []
 
-        for scenario in VALIDATION_SCENARIOS:
+        for road, scenario in ((road, scenario) for road in ROADS for scenario in VALIDATION_SCENARIOS):
             for seed in VALIDATION_SEEDS:
                 observation, _ = self.env.reset(
                     seed=seed,
-                    options={"scenario": scenario},
+                    options={"scenario": scenario, "road": road},
                 )
 
                 total_reward = 0.0
@@ -250,6 +251,7 @@ class FixedValidationCallback(BaseCallback):
                     {
                         "training_timesteps": int(self.num_timesteps),
                         "scenario": scenario,
+                        "road": road,
                         "reset_seed": seed,
                         "episode_reward": total_reward,
                         "episode_steps": len(errors),
@@ -331,7 +333,8 @@ def run_training(args, run_dir):
     save_experiment_setup(run_dir, args)
     set_seeds(args.seed)
 
-    checking_env = ACCEnv()
+    config = Config(road=args.road, fixed_gap=args.fixed_gap, reward_variant=args.reward_variant)
+    checking_env = ACCEnv(config)
 
     try:
         check_env(checking_env)
@@ -342,11 +345,11 @@ def run_training(args, run_dir):
     set_seeds(args.seed)
 
     env = Monitor(
-        ACCEnv(),
+        ACCEnv(config),
         filename=str(run_dir / "training.monitor.csv"),
     )
 
-    validation = FixedValidationCallback(run_dir, args.eval_freq)
+    validation = FixedValidationCallback(run_dir, args.eval_freq, config)
 
     parameters = {
         "n_steps": 1024,
@@ -368,6 +371,7 @@ def run_training(args, run_dir):
         run_dir / "config.json",
         {
             "environment": asdict(env.unwrapped.sim.c),
+            "environment_version": ENVIRONMENT_VERSION,
             "training_seed": args.seed,
             "requested_timesteps": args.steps,
             "device": "cpu",
@@ -375,6 +379,7 @@ def run_training(args, run_dir):
             "deterministic_algorithms": True,
             "validation_seeds": list(VALIDATION_SEEDS),
             "validation_scenarios": list(VALIDATION_SCENARIOS),
+            "validation_roads": list(ROADS),
             "selection_metric": "mean_validation_episode_return",
             "eval_freq": args.eval_freq,
             "checkpoint_freq": args.checkpoint_freq,
@@ -416,7 +421,7 @@ def run_training(args, run_dir):
 
         print(
             f"START | seed={args.seed} | requested_steps={args.steps}"
-            f" | device=cpu | validation_episodes=20",
+            f" | device=cpu | validation_episodes=140",
             flush=True,
         )
         print(f"OUTPUT | {run_dir}", flush=True)
@@ -477,6 +482,9 @@ def main():
     )
 
     parser = argparse.ArgumentParser()
+    parser.add_argument("--road", choices=(*ROADS, "randomized"), default="flat")
+    parser.add_argument("--fixed-gap", type=float, default=None, help="Optional constant gap in metres; default is 5 + 1.5*v")
+    parser.add_argument("--reward-variant", choices=("full", "no_ttc", "no_comfort", "symmetric"), default="full")
     parser.add_argument("--steps", type=int, default=200000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--root", type=Path, default=default_root)
